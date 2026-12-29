@@ -37,8 +37,8 @@ interface IosEqualizerRenderer {
  * and the player only has to say "this one is live now".
  *
  * A flat curve is not "no equalizer": [LiAudioEqualizer] removes the mix so the original playback
- * path is used, which matters for routes (AirPlay, some Bluetooth codecs) where an audio tap does
- * not receive frames. A tap that cannot process reports it and lets the sound through unprocessed
+ * path is used, which matters for routes (some Bluetooth codecs) where an audio tap does not
+ * receive frames. A tap that cannot process reports it and lets the sound through unprocessed
  * rather than muting or pausing the track.
  */
 object IosEqualizer {

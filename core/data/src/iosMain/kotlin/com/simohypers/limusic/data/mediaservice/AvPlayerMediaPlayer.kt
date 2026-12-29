@@ -62,6 +62,7 @@ import platform.AVFoundation.AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRa
 import platform.AVFoundation.AVURLAsset
 import platform.AVFoundation.CMTimeRangeValue
 import platform.AVFoundation.addPeriodicTimeObserverForInterval
+import platform.AVFoundation.allowsExternalPlayback
 import platform.AVFoundation.automaticallyWaitsToMinimizeStalling
 import platform.AVFoundation.currentItem
 import platform.AVFoundation.currentTime
@@ -87,6 +88,7 @@ import platform.UIKit.UIBackgroundTaskIdentifier
 import platform.UIKit.UIApplication
 import platform.Foundation.NSOperationQueue
 import platform.Foundation.NSError
+import platform.Foundation.NSUnderlyingErrorKey
 import platform.Foundation.NSURL
 import platform.Foundation.NSValue
 import platform.darwin.NSObjectProtocol
@@ -182,6 +184,10 @@ private class Deck {
         AVPlayer().apply {
             automaticallyWaitsToMinimizeStalling = true
             preventsDisplaySleepDuringVideoPlayback = false
+            // Audio-only AirPlay: decode on the phone and send the sound over the audio session.
+            // With external playback allowed, AVPlayer hands the asset URL to the receiver, which
+            // cannot open a local download and refuses it with -11870 / OSStatus -17226.
+            allowsExternalPlayback = false
         }
 
     var timeObserver: Any? = null
@@ -199,6 +205,9 @@ private class Deck {
     var durationMismatchLogged = false
     var reportedFailure = false
     var recoveryAttempts = 0
+
+    /** An external-playback refusal gets one effects-free reload; a second one is final. */
+    var externalPlaybackFallbackTried = false
     var stallReported = false
     var lastTimeControlStatus: Long = -1L
     var progressPositionMs = 0L
@@ -727,6 +736,7 @@ internal class AvPlayerMediaPlayer(
         stopped = false
         deck.reportedFailure = false
         deck.recoveryAttempts = 0
+        deck.externalPlaybackFallbackTried = false
         deck.stallReported = false
         deck.endHandled = false
         deck.expectedDurationMs = 0L
@@ -1088,6 +1098,11 @@ internal class AvPlayerMediaPlayer(
 
     private fun applyEffectsToDeck(deck: Deck) {
         val item = deck.item ?: return
+        // The effects-free reload after an external-playback refusal must stay bare.
+        if (deck.externalPlaybackFallbackTried) {
+            IosEqualizer.detach(item)
+            return
+        }
         IosEqualizer.applyTo(item, effectsGain(deck))
     }
 
@@ -1095,6 +1110,18 @@ internal class AvPlayerMediaPlayer(
         applyEffectsToDeck(active)
         fadingOut?.let(::applyEffectsToDeck)
         preloaded?.let(::applyEffectsToDeck)
+    }
+
+    /**
+     * `AVErrorExternalPlaybackNotSupportedForAsset`: AVFoundation reports -11870, wrapping the
+     * MediaToolbox OSStatus -17226. It means the receiver could not play the asset (or the item
+     * was refused on an AirPlay route), not that the downloaded file is unreadable.
+     */
+    private fun isExternalPlaybackUnsupported(error: NSError?): Boolean {
+        if (error == null) return false
+        if (error.code == -11870L || error.code == -17226L) return true
+        val underlying = error.userInfo?.get(NSUnderlyingErrorKey) as? NSError
+        return underlying?.code == -17226L || underlying?.code == -11870L
     }
 
     private fun onCrossfadeSettingsChanged() {
@@ -1466,6 +1493,23 @@ internal class AvPlayerMediaPlayer(
                     "AvPlayer",
                     "item failed at ${currentPosition}ms: code=${error?.code} '${error?.localizedDescription}' userInfo=${error?.userInfo}",
                 )
+                if (isExternalPlaybackUnsupported(error)) {
+                    // External playback is normally disabled on the deck, so audio goes through
+                    // the local decoder. If a receiver still refuses the item, drop the audio mix
+                    // and reload once without effects instead of replaying the same file 3 times.
+                    IosEqualizer.detach(item)
+                    if (!deck.externalPlaybackFallbackTried) {
+                        deck.externalPlaybackFallbackTried = true
+                        if (tryRecover("external playback refused")) return
+                    }
+                    Logger.e(
+                        "AvPlayer",
+                        "external playback refused ${currentMediaItem?.mediaId}; not retrying",
+                    )
+                    expireCurrentFormat()
+                    reportFailure(error)
+                    return
+                }
                 // The URL may have expired between the format row being written and this play;
                 // mark it stale so the retry resolves a fresh one.
                 if (!tryRecover("item failed")) {
@@ -1576,7 +1620,10 @@ internal class AvPlayerMediaPlayer(
         } else if (playing && sinceProgressMs < 1_000) {
             val mark = deck.healthyMark ?: TimeSource.Monotonic.markNow().also { deck.healthyMark = it }
             // Ten seconds of uninterrupted sound: the previous stall is behind us.
-            if (mark.elapsedNow().inWholeMilliseconds >= HEALTHY_AFTER_MS) deck.recoveryAttempts = 0
+            if (mark.elapsedNow().inWholeMilliseconds >= HEALTHY_AFTER_MS) {
+                deck.recoveryAttempts = 0
+                deck.externalPlaybackFallbackTried = false
+            }
         } else if (!playing) {
             deck.healthyMark = null
         }

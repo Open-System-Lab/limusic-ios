@@ -310,9 +310,14 @@ L'égaliseur vit dans `iosApp/Limusic/Audio` : `LiEqualizerDSP.c` est le filtre 
 (`IosEqualizer`) garde la courbe et la réapplique à chaque item que le lecteur crée — changement de
 piste, reprise après erreur — sinon un réglage ne s'entendrait qu'au redémarrage. Une courbe plate
 retire l'`AVAudioMix` au lieu de faire tourner un filtre neutre, et un tap qui ne reçoit pas de
-frames (certaines routes AirPlay, HLS) le signale puis laisse passer le son plutôt que de le couper.
-Le workflow `native-tests` compile le même fichier C sur Ubuntu et vérifie les bandes, le préampli et
-la rampe de lissage, sans runner macOS.
+frames (HLS, certains codecs Bluetooth) le signale puis laisse passer le son plutôt que de le couper.
+Les lecteurs coupent `allowsExternalPlayback` : l'AirPlay reçoit le son décodé sur le téléphone au
+lieu de l'URL de l'asset, qu'un récepteur ne peut pas ouvrir pour un téléchargement local
+(`-11870` / `AVErrorExternalPlaybackNotSupportedForAsset`, `-17226` en dessous). L'égaliseur et la
+normalisation continuent donc de s'appliquer, et un refus résiduel ne recharge le morceau qu'une
+fois sans `AVAudioMix` au lieu de réessayer trois fois le même fichier. Le workflow `native-tests`
+compile le même fichier C sur Ubuntu et vérifie les bandes, le préampli et la rampe de lissage, sans
+runner macOS.
 
 Le crossfade et la normalisation du volume réutilisent le même tap et les mêmes briques pures que
 Media3 (`core/common/.../PlaybackTransitions.kt`, testées en JVM) : `AvPlayerMediaPlayer` garde un
