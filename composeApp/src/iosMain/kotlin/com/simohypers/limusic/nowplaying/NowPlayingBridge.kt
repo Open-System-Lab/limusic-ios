@@ -89,6 +89,9 @@ internal object NowPlayingBridge {
     private var artwork: MPMediaItemArtwork? = null
     private var resumeAfterInterruption = false
 
+    /** An audio interruption is in progress (its Ended notification is not guaranteed to arrive). */
+    private var audioInterrupted = false
+
     fun start() {
         if (started) return
         started = true
@@ -112,7 +115,20 @@ internal object NowPlayingBridge {
 
     private fun observePlaybackState(h: MediaPlayerHandler) {
         scope.launch { h.nowPlayingState.collect { publish(h) } }
-        scope.launch { h.controlState.collect { publish(h) } }
+        scope.launch {
+            var wasPlaying = h.controlState.value.isPlaying
+            h.controlState.collect { control ->
+                // A pause the user asked for cancels any pending interruption resume. A pause while
+                // audioInterrupted is set is the system's own interruption pause, not the user's.
+                if (!control.isPlaying && wasPlaying && !audioInterrupted) resumeAfterInterruption = false
+                if (control.isPlaying && !wasPlaying) {
+                    audioInterrupted = false
+                    resumeAfterInterruption = false
+                }
+                wasPlaying = control.isPlaying
+                publish(h)
+            }
+        }
         scope.launch { h.queueData.collect { publish(h) } }
         scope.launch { h.currentSongIndex.collect { publish(h) } }
         // Buffer/ready transitions matter (they replace the queue), plain progress does not: iOS
@@ -214,8 +230,13 @@ internal object NowPlayingBridge {
         }
         center.pauseCommand.addTargetWithHandler {
             Logger.i(TAG, "remote pause")
+            resumeAfterInterruption = false
+            audioInterrupted = false
             scope.launch {
-                if (h.controlState.value.isPlaying) h.onPlayerEvent(PlayerEvent.PlayPause)
+                if (h.controlState.value.isPlaying) {
+                    h.player.pause()
+                    h.stopProgressUpdate()
+                }
                 publish(h)
             }
             MPRemoteCommandHandlerStatusSuccess
@@ -277,14 +298,28 @@ internal object NowPlayingBridge {
 
     private suspend fun playFromRemote() {
         val h = handler ?: return
+        resumeAfterInterruption = false
+        audioInterrupted = false
         if (h.controlState.value.isPlaying) return
-        // A Bluetooth button after a cold launch: no media item, so there is nothing to toggle.
+        // A Bluetooth button after a cold launch: no media item, so there is nothing to restore.
         if (h.getCurrentMediaItem() == null) {
             if (!h.restoreQueueAndPlay()) return
         } else {
-            h.onPlayerEvent(PlayerEvent.PlayPause)
+            // Play explicitly: PlayPause toggles, and after a failed resume it would pause instead.
+            h.player.play()
+            h.startProgressUpdate()
         }
         AVAudioSession.sharedInstance().setActive(true, error = null)
+        publish(h)
+    }
+
+    /** Resume after an interruption with explicit play (not a toggle). */
+    private fun resumePlayback(h: MediaPlayerHandler) {
+        resumeAfterInterruption = false
+        audioInterrupted = false
+        AVAudioSession.sharedInstance().setActive(true, error = null)
+        h.player.play()
+        h.startProgressUpdate()
         publish(h)
     }
 
@@ -309,7 +344,20 @@ internal object NowPlayingBridge {
             queue = NSOperationQueue.mainQueue,
         ) {
             AppVisible.state.value = true
-            handler?.let(::publish)
+            handler?.let { h ->
+                // YouTube (and some other apps) never post AVAudioSessionInterruptionTypeEnded.
+                // When the app becomes active again and nothing else is playing, the interruption
+                // is over: resume if the user was playing before it began.
+                if (audioInterrupted && !AVAudioSession.sharedInstance().otherAudioPlaying) {
+                    if (resumeAfterInterruption) {
+                        Logger.i(TAG, "interruption fallback on app active; resuming")
+                        resumePlayback(h)
+                    } else {
+                        audioInterrupted = false
+                    }
+                }
+                publish(h)
+            }
         }
         center.addObserverForName(
             name = UIApplicationWillResignActiveNotification,
@@ -369,9 +417,17 @@ internal object NowPlayingBridge {
             when (type) {
                 AVAudioSessionInterruptionTypeBegan -> {
                     val h = handler ?: return@addObserverForName
-                    resumeAfterInterruption = h.controlState.value.isPlaying
+                    // iOS may already have paused the player when the notification arrives, so read
+                    // the user's intent from playWhenReady rather than controlState.isPlaying.
+                    resumeAfterInterruption = h.player.playWhenReady || h.controlState.value.isPlaying
+                    audioInterrupted = true
                     Logger.i(TAG, "audio interruption began (wasPlaying=$resumeAfterInterruption)")
-                    if (resumeAfterInterruption) scope.launch { h.onPlayerEvent(PlayerEvent.PlayPause) }
+                    if (resumeAfterInterruption) {
+                        // Pause explicitly, never via PlayPause (a toggle can resume a player iOS
+                        // already paused).
+                        h.player.pause()
+                        h.stopProgressUpdate()
+                    }
                 }
 
                 AVAudioSessionInterruptionTypeEnded -> {
@@ -383,11 +439,12 @@ internal object NowPlayingBridge {
                     if (resumeAfterInterruption && mayResume && h != null) {
                         scope.launch {
                             session.setActive(true, error = null)
-                            h.onPlayerEvent(PlayerEvent.PlayPause)
-                            publish(h)
+                            resumePlayback(h)
                         }
+                    } else {
+                        resumeAfterInterruption = false
+                        audioInterrupted = false
                     }
-                    resumeAfterInterruption = false
                 }
             }
         }
