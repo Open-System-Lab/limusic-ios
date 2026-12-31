@@ -16,7 +16,6 @@ import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -104,13 +103,10 @@ internal object NowPlayingBridge {
 
     private var artworkUrl: String? = null
     private var artwork: MPMediaItemArtwork? = null
-    private var resumeAfterInterruption = false
-
-    /** An audio interruption is in progress (its Ended notification is not guaranteed to arrive). */
+    /** True while Limusic paused itself because another app's audio is active. */
     private var audioInterrupted = false
-    private var sawOtherAudio = false
+    private var resumeAfterInterruption = false
     private var silentKeepAlive: AVAudioPlayer? = null
-    private var interruptionPoll: Job? = null
 
     fun start() {
         if (started) return
@@ -121,12 +117,16 @@ internal object NowPlayingBridge {
                 return
             }
         handler = h
+        // Option B: one permanent mix-compatible playback session, so YouTube never evicts us
+        // and the audio-activity poll below is the single detector for pause and resume.
+        ensureMixedPlaybackSession()
 
         AppVisible.state.value = UIApplication.sharedApplication.applicationState == UIApplicationState.UIApplicationStateActive
         observeLifecycle()
         observeAudioSession()
         configureCommands(h)
         observePlaybackState(h)
+        startOtherAudioPoll()
         publish(h)
         Logger.i(TAG, "now-playing bridge started")
     }
@@ -134,12 +134,19 @@ internal object NowPlayingBridge {
     // ------------------------------------------------------------------ state -> system
 
     private fun observePlaybackState(h: MediaPlayerHandler) {
-        scope.launch { h.nowPlayingState.collect { publish(h) } }
+        scope.launch {
+            h.nowPlayingState.collect { state ->
+                // The silent keepalive loop runs whenever a song is loaded, not only during an
+                // interruption: it keeps the app runnable so the 1 s audio poll works in background.
+                if (state.isNotEmpty()) startSilentKeepAlive() else stopSilentKeepAlive()
+                publish(h)
+            }
+        }
         scope.launch {
             var wasPlaying = h.controlState.value.isPlaying
             h.controlState.collect { control ->
-                // A pause the user asked for cancels any pending interruption resume. A pause while
-                // audioInterrupted is set is the system's own interruption pause, not the user's.
+                // A pause the user asked for cancels any pending auto-resume. A pause while
+                // audioInterrupted is set is our own auto-pause for other audio, not the user's.
                 if (!control.isPlaying && wasPlaying && !audioInterrupted) resumeAfterInterruption = false
                 if (control.isPlaying && !wasPlaying) clearInterruptionState()
                 wasPlaying = control.isPlaying
@@ -324,78 +331,92 @@ internal object NowPlayingBridge {
             h.player.play()
             h.startProgressUpdate()
         }
-        AVAudioSession.sharedInstance().setCategory(AVAudioSessionCategoryPlayback, error = null)
         AVAudioSession.sharedInstance().setActive(true, error = null)
         publish(h)
     }
 
-    /** Drop any pending interruption resume and stop the background keepalive/probe. */
+    /** Drop the auto-pause flags. The silent keepalive and permanent mixed session stay. */
     private fun clearInterruptionState() {
         resumeAfterInterruption = false
         audioInterrupted = false
-        sawOtherAudio = false
-        stopSilentKeepAlive()
     }
 
     private fun stopSilentKeepAlive() {
-        interruptionPoll?.cancel()
-        interruptionPoll = null
+        if (silentKeepAlive == null) return
         runCatching { silentKeepAlive?.stop() }
         silentKeepAlive = null
+        Logger.i(TAG, "silent keepalive audio stopped")
     }
 
-    /**
-     * A looping silent AVAudioPlayer keeps the app's audio session active while another app holds
-     * audio, so the process can keep polling in the background. The category is mix-compatible so
-     * starting it does not evict the other app.
-     */
+    /** A looping silent AVAudioPlayer keeps the app runnable in background for the audio poll. */
     private fun startSilentKeepAlive() {
         if (silentKeepAlive != null) return
         runCatching {
-            val session = AVAudioSession.sharedInstance()
-            session.setCategory(AVAudioSessionCategoryPlayback, AVAudioSessionCategoryOptionMixWithOthers, null)
-            session.setActive(true, null)
             val bytes = silentWav()
             val data = bytes.usePinned { NSData.dataWithBytes(it.addressOf(0), bytes.size.toULong()) }
             val player = AVAudioPlayer(data, null)
             player.numberOfLoops = -1
             if (!player.prepareToPlay()) error("prepareToPlay returned false")
             if (!player.play()) error("play returned false")
+            // Ordering: only assert the mixed session once the silent player is verified playing.
+            ensureMixedPlaybackSession()
             silentKeepAlive = player
             Logger.i(TAG, "silent keepalive audio started")
         }.onFailure { Logger.w(TAG, "silent keepalive failed: ${it.message}") }
     }
 
-    private fun startInterruptionPoll() {
-        interruptionPoll?.cancel()
-        interruptionPoll =
-            scope.launch {
-                var quiet = 0
-                var tick = 0
-                while (isActive && audioInterrupted) {
-                    delay(INTERRUPTION_POLL_MS)
-                    val session = AVAudioSession.sharedInstance()
-                    val other = session.isOtherAudioPlaying()
-                    val hint = session.secondaryAudioShouldBeSilencedHint
-                    if (other || hint) {
-                        if (!sawOtherAudio) Logger.i(TAG, "interruption poll: other audio detected (other=$other hint=$hint)")
-                        sawOtherAudio = true
-                        quiet = 0
-                    } else if (sawOtherAudio) {
-                        quiet++
-                    }
-                    if (tick % 5 == 0 || (sawOtherAudio && quiet > 0)) {
-                        Logger.i(TAG, "interruption poll: other=$other hint=$hint sawOther=$sawOtherAudio quiet=$quiet keepalive=${silentKeepAlive != null}")
-                    }
-                    tick++
-                    if (sawOtherAudio && quiet >= QUIET_POLLS_TO_RESUME && audioInterrupted && resumeAfterInterruption) {
-                        val h = handler
-                        Logger.i(TAG, "other audio stopped; resuming in background")
-                        if (h != null) resumePlayback(h) else clearInterruptionState()
-                        return@launch
+    /** One permanent Playback + MixWithOthers session for the whole app run. */
+    private fun ensureMixedPlaybackSession() {
+        val session = AVAudioSession.sharedInstance()
+        session.setCategory(AVAudioSessionCategoryPlayback, AVAudioSessionCategoryOptionMixWithOthers, null)
+        session.setActive(true, null)
+    }
+
+    /**
+     * The sole detector both ways under Option B: non-mixable apps like YouTube never interrupt
+     * our mixed session, so poll audio activity every second. Other audio sustained for ~2 ticks
+     * pauses Limusic (recording intent to resume); quiet for ~2 ticks resumes explicitly.
+     */
+    private fun startOtherAudioPoll() {
+        scope.launch {
+            var otherTicks = 0
+            var quietTicks = 0
+            var lastLogged: Boolean? = null
+            while (isActive) {
+                delay(INTERRUPTION_POLL_MS)
+                val h = handler ?: continue
+                val session = AVAudioSession.sharedInstance()
+                val other = session.isOtherAudioPlaying() || session.secondaryAudioShouldBeSilencedHint
+                if (other) {
+                    otherTicks++
+                    quietTicks = 0
+                } else {
+                    quietTicks++
+                    otherTicks = 0
+                }
+                if (other != lastLogged || (other && otherTicks == QUIET_POLLS_TO_RESUME) || (!other && quietTicks == QUIET_POLLS_TO_RESUME && audioInterrupted)) {
+                    Logger.i(
+                        TAG,
+                        "other-audio poll: other=$other otherTicks=$otherTicks quietTicks=$quietTicks autoPaused=$audioInterrupted resumeIntent=$resumeAfterInterruption playing=${h.controlState.value.isPlaying} keepalive=${silentKeepAlive != null}",
+                    )
+                    lastLogged = other
+                }
+                if (otherTicks >= QUIET_POLLS_TO_RESUME && !audioInterrupted && (h.controlState.value.isPlaying || h.player.playWhenReady)) {
+                    resumeAfterInterruption = true
+                    audioInterrupted = true
+                    Logger.i(TAG, "other audio sustained; pausing Limusic (otherTicks=$otherTicks)")
+                    h.player.pause()
+                    h.stopProgressUpdate()
+                } else if (quietTicks >= QUIET_POLLS_TO_RESUME && audioInterrupted) {
+                    if (resumeAfterInterruption) {
+                        Logger.i(TAG, "other audio gone; resuming Limusic (quietTicks=$quietTicks)")
+                        resumePlayback(h)
+                    } else {
+                        audioInterrupted = false
                     }
                 }
             }
+        }
     }
 
     /** One second of silence, 8 kHz 16-bit mono PCM, built in memory for the keepalive loop. */
@@ -429,12 +450,10 @@ internal object NowPlayingBridge {
         return out
     }
 
-    /** Resume after an interruption with explicit play (not a toggle). */
+    /** Resume after other audio ends with explicit play (not a toggle). */
     private fun resumePlayback(h: MediaPlayerHandler) {
         clearInterruptionState()
-        val session = AVAudioSession.sharedInstance()
-        session.setCategory(AVAudioSessionCategoryPlayback, error = null)
-        session.setActive(true, error = null)
+        AVAudioSession.sharedInstance().setActive(true, error = null)
         h.player.play()
         h.startProgressUpdate()
         publish(h)
@@ -463,22 +482,11 @@ internal object NowPlayingBridge {
         ) {
             AppVisible.state.value = true
             handler?.let { h ->
-                // Fallback for apps that never post AVAudioSessionInterruptionTypeEnded (YouTube).
-                // Also covers the app becoming active while no other audio is playing.
-                if (audioInterrupted) {
-                    val session = AVAudioSession.sharedInstance()
-                    val other = session.isOtherAudioPlaying()
-                    val hint = session.secondaryAudioShouldBeSilencedHint
-                    Logger.i(TAG, "app active during interruption (other=$other hint=$hint wasPlaying=$resumeAfterInterruption keepalive=${silentKeepAlive != null})")
-                    if (!other && !hint) {
-                        if (resumeAfterInterruption) {
-                            Logger.i(TAG, "interruption fallback on app active; resuming")
-                            resumePlayback(h)
-                        } else {
-                            clearInterruptionState()
-                        }
-                    }
-                }
+                val session = AVAudioSession.sharedInstance()
+                Logger.i(
+                    TAG,
+                    "app active (other=${session.isOtherAudioPlaying()} hint=${session.secondaryAudioShouldBeSilencedHint} autoPaused=$audioInterrupted resumeIntent=$resumeAfterInterruption playing=${h.controlState.value.isPlaying} keepalive=${silentKeepAlive != null})",
+                )
                 publish(h)
             }
         }
@@ -537,61 +545,25 @@ internal object NowPlayingBridge {
         ) { notification ->
             val info = notification?.userInfo
             val type = (info?.get(AVAudioSessionInterruptionTypeKey) as? NSNumber)?.unsignedLongValue
+            val options = (info?.get(AVAudioSessionInterruptionOptionKey) as? NSNumber)?.unsignedLongValue ?: 0uL
+            val mayResume = (options and AVAudioSessionInterruptionOptionShouldResume) != 0uL
+            val currentSession = AVAudioSession.sharedInstance()
+            val h = handler
             when (type) {
-                AVAudioSessionInterruptionTypeBegan -> {
-                    val h = handler ?: return@addObserverForName
-                    val options = (info?.get(AVAudioSessionInterruptionOptionKey) as? NSNumber)?.unsignedLongValue ?: 0uL
-                    val currentSession = AVAudioSession.sharedInstance()
-                    val other = currentSession.isOtherAudioPlaying()
-                    val hint = currentSession.secondaryAudioShouldBeSilencedHint
-                    // iOS may already have paused the player when the notification arrives, so read
-                    // the user's intent from playWhenReady rather than controlState.isPlaying.
-                    resumeAfterInterruption = h.player.playWhenReady || h.controlState.value.isPlaying
-                    audioInterrupted = true
-                    sawOtherAudio = other || hint
+                AVAudioSessionInterruptionTypeBegan ->
                     Logger.i(
                         TAG,
-                        "audio interruption began (wasPlaying=$resumeAfterInterruption other=$other hint=$hint optionsRaw=$options)",
+                        "audio interruption began (optionsRaw=$options other=${currentSession.isOtherAudioPlaying()} hint=${currentSession.secondaryAudioShouldBeSilencedHint} playing=${h?.controlState?.value?.isPlaying} autoPaused=$audioInterrupted keepalive=${silentKeepAlive != null})",
                     )
-                    if (resumeAfterInterruption) {
-                        // Pause explicitly, never via PlayPause (a toggle can resume a player iOS
-                        // already paused).
-                        h.player.pause()
-                        h.stopProgressUpdate()
-                        // Keep the process runnable in the background so we can detect when the
-                        // other app stops; YouTube never posts InterruptionTypeEnded.
-                        startSilentKeepAlive()
-                        startInterruptionPoll()
-                    }
-                }
 
-                AVAudioSessionInterruptionTypeEnded -> {
-                    val options =
-                        (info?.get(AVAudioSessionInterruptionOptionKey) as? NSNumber)?.unsignedLongValue ?: 0uL
-                    val mayResume = (options and AVAudioSessionInterruptionOptionShouldResume) != 0uL
-                    val currentSession = AVAudioSession.sharedInstance()
-                    val other = currentSession.isOtherAudioPlaying()
-                    val hint = currentSession.secondaryAudioShouldBeSilencedHint
+                AVAudioSessionInterruptionTypeEnded ->
                     Logger.i(
                         TAG,
-                        "audio interruption ended (optionsRaw=$options mayResume=$mayResume wasPlaying=$resumeAfterInterruption interrupted=$audioInterrupted other=$other hint=$hint keepalive=${silentKeepAlive != null})",
+                        "audio interruption ended (optionsRaw=$options mayResume=$mayResume other=${currentSession.isOtherAudioPlaying()} hint=${currentSession.secondaryAudioShouldBeSilencedHint} autoPaused=$audioInterrupted resumeIntent=$resumeAfterInterruption playing=${h?.controlState?.value?.isPlaying} keepalive=${silentKeepAlive != null})",
                     )
-                    val h = handler
-                    if (resumeAfterInterruption && mayResume && h != null) {
-                        if (other || hint) {
-                            // The system says we may resume but another app still holds audio:
-                            // keep probing in the background and resume once it is gone.
-                            sawOtherAudio = true
-                            if (interruptionPoll == null) startInterruptionPoll()
-                            Logger.i(TAG, "interruption ended with shouldResume while other audio still active; keeping probe")
-                        } else {
-                            scope.launch { resumePlayback(h) }
-                        }
-                    } else {
-                        // Respect an Ended notification without ShouldResume: do not auto-resume.
-                        clearInterruptionState()
-                    }
-                }
+
+                // Interruption notifications are diagnostic only under Option B; the 1 s poll drives
+                // pause and resume for both directions.
             }
         }
         center.addObserverForName(
@@ -607,7 +579,9 @@ internal object NowPlayingBridge {
                 handler?.let { h ->
                     if (h.controlState.value.isPlaying) {
                         scope.launch {
-                            h.onPlayerEvent(PlayerEvent.PlayPause)
+                            clearInterruptionState()
+                            h.player.pause()
+                            h.stopProgressUpdate()
                             publish(h)
                         }
                     }
