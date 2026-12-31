@@ -41,6 +41,7 @@ import platform.AVFAudio.secondaryAudioShouldBeSilencedHint
 import platform.AVFAudio.setActive
 import platform.CoreGraphics.CGSizeMake
 import platform.Foundation.NSData
+import platform.Foundation.dataWithBytes
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSNumber
 import platform.Foundation.NSOperationQueue
