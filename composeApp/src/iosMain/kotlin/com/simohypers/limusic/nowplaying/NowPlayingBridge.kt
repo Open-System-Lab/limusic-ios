@@ -27,6 +27,7 @@ import platform.AVFAudio.AVAudioSessionInterruptionTypeKey
 import platform.AVFAudio.AVAudioSessionRouteChangeNotification
 import platform.AVFAudio.AVAudioSessionRouteChangeReasonKey
 import platform.AVFAudio.AVAudioSessionRouteChangeReasonOldDeviceUnavailable
+import platform.AVFAudio.isOtherAudioPlaying
 import platform.AVFAudio.setActive
 import platform.CoreGraphics.CGSizeMake
 import platform.Foundation.NSNotificationCenter
@@ -348,7 +349,7 @@ internal object NowPlayingBridge {
                 // YouTube (and some other apps) never post AVAudioSessionInterruptionTypeEnded.
                 // When the app becomes active again and nothing else is playing, the interruption
                 // is over: resume if the user was playing before it began.
-                if (audioInterrupted && !AVAudioSession.sharedInstance().otherAudioPlaying) {
+                if (audioInterrupted && !AVAudioSession.sharedInstance().isOtherAudioPlaying()) {
                     if (resumeAfterInterruption) {
                         Logger.i(TAG, "interruption fallback on app active; resuming")
                         resumePlayback(h)
