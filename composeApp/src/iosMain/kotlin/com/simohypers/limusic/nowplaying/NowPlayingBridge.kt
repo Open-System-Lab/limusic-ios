@@ -127,6 +127,7 @@ internal object NowPlayingBridge {
         observeAudioSession()
         configureCommands(h)
         observePlaybackState(h)
+        startOtherAudioWatcher()
         publish(h)
         Logger.i(TAG, "now-playing bridge started")
     }
@@ -324,17 +325,61 @@ internal object NowPlayingBridge {
             h.player.play()
             h.startProgressUpdate()
         }
-        AVAudioSession.sharedInstance().setCategory(AVAudioSessionCategoryPlayback, error = null)
-        AVAudioSession.sharedInstance().setActive(true, error = null)
+        restorePlaybackSession()
         publish(h)
+    }
+
+    /**
+     * Other audio starting while Limusic plays must pause it. Normally the non-mixable playback
+     * session makes iOS post an interruption; this watcher also catches mixable apps that never
+     * interrupt us, and keeps the intent so the background probe can resume when they stop.
+     */
+    private fun startOtherAudioWatcher() {
+        scope.launch {
+            while (isActive) {
+                delay(INTERRUPTION_POLL_MS)
+                val h = handler ?: continue
+                if (audioInterrupted || !h.controlState.value.isPlaying) continue
+                val session = AVAudioSession.sharedInstance()
+                val other = session.isOtherAudioPlaying()
+                val hint = session.secondaryAudioShouldBeSilencedHint
+                if (other || hint) {
+                    Logger.i(TAG, "other audio started while playing (other=$other hint=$hint); pausing")
+                    pauseForOtherAudio(h)
+                }
+            }
+        }
+    }
+
+    private fun pauseForOtherAudio(h: MediaPlayerHandler) {
+        if (audioInterrupted) return
+        resumeAfterInterruption = true
+        audioInterrupted = true
+        sawOtherAudio = true
+        h.player.pause()
+        h.stopProgressUpdate()
+        startSilentKeepAlive()
+        startInterruptionPoll()
+        Logger.i(TAG, "paused for other audio; keepalive=${silentKeepAlive != null}")
+    }
+
+    /** Restore the non-mixable playback session used while Limusic itself is playing. */
+    private fun restorePlaybackSession() {
+        val session = AVAudioSession.sharedInstance()
+        session.setCategory(AVAudioSessionCategoryPlayback, error = null)
+        session.setActive(true, error = null)
     }
 
     /** Drop any pending interruption resume and stop the background keepalive/probe. */
     private fun clearInterruptionState() {
+        val hadKeepAlive = audioInterrupted || silentKeepAlive != null || interruptionPoll != null
         resumeAfterInterruption = false
         audioInterrupted = false
         sawOtherAudio = false
         stopSilentKeepAlive()
+        // Never leave the mix-compatible keepalive category behind: if it stays, YouTube mixes
+        // with Limusic instead of interrupting it and the music never pauses.
+        if (hadKeepAlive) restorePlaybackSession()
     }
 
     private fun stopSilentKeepAlive() {
@@ -432,9 +477,7 @@ internal object NowPlayingBridge {
     /** Resume after an interruption with explicit play (not a toggle). */
     private fun resumePlayback(h: MediaPlayerHandler) {
         clearInterruptionState()
-        val session = AVAudioSession.sharedInstance()
-        session.setCategory(AVAudioSessionCategoryPlayback, error = null)
-        session.setActive(true, error = null)
+        restorePlaybackSession()
         h.player.play()
         h.startProgressUpdate()
         publish(h)
